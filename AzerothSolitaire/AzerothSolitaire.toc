@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Azeroth Solitaire
+## Author: Arroot
+## Notes: A solitaire card game collection for WoW Forever.
+## Version: 0.3.0
+## SavedVariables: AzerothSolitaireDB
+
+SolitaireGames.lua
+AzerothSolitaire.lua
