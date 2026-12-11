@@ -1309,7 +1309,7 @@ function games.CanMoveGapsCard(state, sourceIndex, destinationIndex)
         and card.suit == left.suit and card.rank == left.rank + 1
 end
 
-function games.FindGapsMove(state, avoidRecentReverse)
+function games.FindGapsMove(state, avoidRecentReverse, avoidRepeatedState)
     if state.mode ~= "gaps" then return nil end
     for destinationIndex = 1, 52 do
         if #state.tableau[destinationIndex] == 0 then
@@ -1342,7 +1342,9 @@ function games.FindGapsMove(state, avoidRecentReverse)
                             end
                         end
                     end
-                    if not reversed then return candidate end
+                    if not reversed and not (avoidRepeatedState and avoidRepeatedState(candidate)) then
+                        return candidate
+                    end
                 end
             end
         end

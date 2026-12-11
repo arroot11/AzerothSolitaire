@@ -194,6 +194,7 @@ local game = {
     initialized = false,
     hint = nil,
     recentTransfers = {},
+    hintStateHistory = {},
     undoHistory = {},
     message = "Loading deal...",
 }
@@ -1192,6 +1193,138 @@ local function getCardKey(card)
     return card and (card.suit .. ":" .. (card.copy or 1) .. ":" .. card.rank) or ""
 end
 
+local HINT_STATE_HISTORY_LIMIT = 48
+
+local function getHintStateKey(state)
+    local parts = { state.mode or "" }
+    local function addPile(label, pile)
+        parts[#parts + 1] = label .. "="
+        for _, card in ipairs(pile or {}) do
+            parts[#parts + 1] = getCardKey(card) .. (card.faceUp and "u" or "d") .. ","
+        end
+        parts[#parts + 1] = ";"
+    end
+
+    addPile("stock", state.stock)
+    addPile("waste", state.waste)
+    addPile("reserve", state.reserve)
+    for index, pile in ipairs(state.tableau or {}) do
+        addPile("t" .. index, pile)
+    end
+    for index = 1, state.cellCount or 0 do
+        local card = state.cells and state.cells[index]
+        parts[#parts + 1] = "c" .. index .. "=" .. (card and (getCardKey(card) .. (card.faceUp and "u" or "d")) or "-") .. ";"
+    end
+    for index, pile in ipairs(state.foundations or {}) do
+        addPile("f" .. index, pile)
+    end
+    parts[#parts + 1] = "base=" .. tostring(state.foundationBase or "")
+    parts[#parts + 1] = "redeals=" .. tostring(state.redealsRemaining or 0)
+    parts[#parts + 1] = "runs=" .. tostring(state.completedRuns or 0)
+    return table.concat(parts)
+end
+
+local function rememberHintState()
+    if not game.active then
+        return
+    end
+    game.hintStateHistory = game.hintStateHistory or {}
+    local key = getHintStateKey(game)
+    if game.hintStateHistory[#game.hintStateHistory] == key then
+        return
+    end
+    game.hintStateHistory[#game.hintStateHistory + 1] = key
+    if #game.hintStateHistory > HINT_STATE_HISTORY_LIMIT then
+        table.remove(game.hintStateHistory, 1)
+    end
+end
+
+local function getCandidateStateKey(candidate)
+    if not candidate.source or not candidate.destinationKind then
+        return nil
+    end
+
+    local simulated = {}
+    for _, field in ipairs({
+        "mode", "stock", "waste", "cells", "cellCount", "reserve",
+        "foundations", "tableau", "tableauCount", "foundationSuits",
+        "foundationBase", "foundationBaseRanks", "redealsRemaining",
+        "completedRuns", "completedRunTarget", "clockRevealedCount",
+        "clockKingsSeen", "clockGameOver",
+    }) do
+        simulated[field] = cloneValue(game[field])
+    end
+
+    local moving = rules.MoveSelected(simulated, candidate.source)
+    if not moving or #moving == 0 then
+        return nil
+    end
+
+    if simulated.mode == "accordion" and candidate.destinationKind == "tableau" then
+        table.remove(simulated.tableau, candidate.source.index)
+        simulated.tableauCount = #simulated.tableau
+    end
+
+    local destinationKind = candidate.destinationKind
+    local destinationIndex = candidate.destinationIndex
+    if destinationKind == "tableau" then
+        local destination = simulated.tableau[destinationIndex]
+        if not destination then return nil end
+        for _, card in ipairs(moving) do
+            destination[#destination + 1] = card
+        end
+    elseif destinationKind == "foundation" then
+        local destination = simulated.foundations[destinationIndex]
+        if not destination then return nil end
+        for _, card in ipairs(moving) do
+            destination[#destination + 1] = card
+        end
+    elseif destinationKind == "cell" then
+        simulated.cells[destinationIndex] = moving[1]
+    elseif destinationKind == "reserve" then
+        simulated.reserve[#simulated.reserve + 1] = moving[1]
+    else
+        return nil
+    end
+
+    if simulated.mode == "sultan" and destinationKind == "foundation" and candidate.source.kind == "cell" then
+        local replacement = table.remove(simulated.waste)
+        if not replacement and #simulated.stock > 0 then
+            replacement = table.remove(simulated.stock)
+        end
+        if replacement then
+            replacement.faceUp = true
+            simulated.cells[candidate.source.index] = replacement
+        end
+    end
+    if simulated.mode == "aceskings" and destinationKind == "foundation"
+        and candidate.source.kind == "tableau" and candidate.source.index <= 4
+        and #simulated.stock > 0 then
+        local replacement = table.remove(simulated.stock)
+        replacement.faceUp = true
+        simulated.tableau[candidate.source.index][1] = replacement
+    end
+
+    rules.FillCanfieldColumns(simulated)
+    if destinationKind == "tableau" then
+        rules.CompleteSpiderRuns(simulated)
+    end
+    return getHintStateKey(simulated)
+end
+
+local function candidateRepeatsHintState(candidate)
+    local key = getCandidateStateKey(candidate)
+    if not key then
+        return false
+    end
+    for _, previousKey in ipairs(game.hintStateHistory or {}) do
+        if previousKey == key then
+            return true
+        end
+    end
+    return false
+end
+
 local function isRecentReverse(candidate)
     local history = game.recentTransfers
     local firstRecent = math.max(1, #history - 7)
@@ -1209,13 +1342,200 @@ local function isRecentReverse(candidate)
     return false
 end
 
-local function rememberTransfer(source, destinationKind, destinationIndex, cards, revealedHidden)
-    local reversibleCrescentFoundationMove = game.mode == "crescent"
-        and source.kind == "foundation" and destinationKind == "foundation"
-    if revealedHidden or (destinationKind == "foundation" and not reversibleCrescentFoundationMove) then
-        game.recentTransfers = {}
+local alternatingColorFoundationModes = {
+    klondike = true,
+    doubleklondike = true,
+    freecell = true,
+    easthaven = true,
+    yukon = true,
+    thievesegypt = true,
+    missmilligan = true,
+    kingalbert = true,
+}
+
+local function hasOppositeColorFoundationPredecessors(card)
+    local requiredSuits = {}
+    local requiredCopies = #game.foundations >= 8 and 2 or 1
+    for suitIndex, suitInfo in ipairs(suits) do
+        if suitInfo.color ~= card.color then
+            requiredSuits[suitIndex] = 0
+        end
     end
 
+    for _, pile in ipairs(game.foundations) do
+        local top = pile[#pile]
+        if top and requiredSuits[top.suit] ~= nil and top.color ~= card.color
+            and top.rank >= card.rank - 1 then
+            requiredSuits[top.suit] = requiredSuits[top.suit] + 1
+        end
+    end
+
+    for _, completedCopies in pairs(requiredSuits) do
+        if completedCopies < requiredCopies then
+            return false
+        end
+    end
+    return true
+end
+
+local function foundationHintPriority(card, foundationIndex)
+    local pile = game.foundations[foundationIndex]
+    if #pile == 0 or card.rank <= 2 then
+        return 100
+    end
+    if alternatingColorFoundationModes[game.mode] then
+        return hasOppositeColorFoundationPredecessors(card) and 30 or nil
+    end
+    return 60
+end
+
+local function cardHasNewDestination(card, sourceIndex, destinationIndex, allowCell)
+    if not card or not card.faceUp then
+        return false
+    end
+    for foundationIndex = 1, #game.foundations do
+        if rules.CanPlaceOnFoundation(game, card, foundationIndex) then
+            return true
+        end
+    end
+    for columnIndex, column in ipairs(game.tableau) do
+        if columnIndex ~= sourceIndex and columnIndex ~= destinationIndex
+            and canPlaceOnTableau(card, column) then
+            return true
+        end
+    end
+    if allowCell ~= false then
+        for cellIndex = 1, game.cellCount do
+            if rules.CanPlaceInCell(game, card, cellIndex) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local freeCellColumnModes = {
+    freecell = true,
+    bakersgame = true,
+    eightoff = true,
+    seahaven = true,
+}
+
+local function hasUsefulCardForNewEmptyColumn(candidate)
+    local source = candidate.source
+    if not source or source.kind ~= "tableau" or source.cardIndex ~= 1
+        or candidate.destinationKind ~= "tableau"
+        or #game.tableau[candidate.destinationIndex] == 0 then
+        return false
+    end
+
+    if not freeCellColumnModes[game.mode] then
+        for _, column in ipairs(game.tableau) do
+            if #column == 0 then
+                return false
+            end
+        end
+    end
+
+    local emptyColumn = {}
+    local function canStart(card, selected, moving)
+        return card and canPlaceOnTableau(card, emptyColumn)
+            and (not selected or rules.CanMoveStack(game, selected, moving, source.index))
+    end
+
+    local wasteTop = game.waste[#game.waste]
+    if canStart(wasteTop) then return true end
+    for cellIndex = 1, game.cellCount do
+        if canStart(game.cells[cellIndex]) then return true end
+    end
+
+    if #game.reserve > 0 then
+        if game.mode == "kingalbert" or game.mode == "flowergarden" then
+            for reserveIndex, card in ipairs(game.reserve) do
+                local reserveSource = { kind = "reserve", index = 1, cardIndex = reserveIndex }
+                if canStart(card, reserveSource, rules.SelectedCards(game, reserveSource)) then return true end
+            end
+        else
+            local reserveSource = { kind = "reserve", index = 1, cardIndex = #game.reserve }
+            local card = game.reserve[#game.reserve]
+            if canStart(card, reserveSource, rules.SelectedCards(game, reserveSource)) then return true end
+        end
+    end
+
+    for columnIndex, column in ipairs(game.tableau) do
+        if columnIndex ~= source.index then
+            for cardIndex, card in ipairs(column) do
+                if card.faceUp then
+                    local tableauSource = { kind = "tableau", index = columnIndex, cardIndex = cardIndex }
+                    local moving = rules.SelectedCards(game, tableauSource)
+                    if #moving > 0 and canStart(card, tableauSource, moving) then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function getHintCandidatePriority(kind, index, cardIndex, card, cardCount,
+    destinationKind, destinationIndex, uncoversHidden)
+    if uncoversHidden and destinationKind ~= "foundation" then
+        return 120
+    end
+
+    if destinationKind == "foundation" then
+        if kind == "foundation" then
+            return 15
+        end
+        local priority = foundationHintPriority(card, destinationIndex)
+        if priority and uncoversHidden then
+            return 120
+        end
+        return priority
+    end
+
+    if destinationKind == "tableau" then
+        if kind == "tableau" then
+            local column = game.tableau[index]
+            local exposedCard = cardIndex > 1 and column[cardIndex - 1]
+            if exposedCard and cardHasNewDestination(exposedCard, index, destinationIndex) then
+                return 55
+            end
+
+            local candidate = {
+                source = { kind = kind, index = index, cardIndex = cardIndex },
+                destinationKind = destinationKind,
+                destinationIndex = destinationIndex,
+                cardCount = cardCount,
+            }
+            if cardIndex == 1 and cardCount == #column
+                and hasUsefulCardForNewEmptyColumn(candidate) then
+                return 60
+            end
+            return nil
+        elseif kind == "foundation" then
+            return game.mode == "crescent" and 15 or nil
+        elseif kind == "cell" then
+            return 60
+        elseif kind == "waste" or kind == "reserve" then
+            return 60
+        end
+    elseif destinationKind == "cell" then
+        if kind == "cell" then
+            return nil
+        elseif kind == "tableau" then
+            local column = game.tableau[index]
+            local exposedCard = cardIndex > 1 and column[cardIndex - 1]
+            return exposedCard and cardHasNewDestination(exposedCard, index, nil, false) and 55 or 20
+        elseif game.mode == "sultan" then
+            return kind == "waste" and 60 or nil
+        end
+        return 20
+    end
+
+    return nil
+end
+
+local function rememberTransfer(source, destinationKind, destinationIndex, cards)
     game.recentTransfers[#game.recentTransfers + 1] = {
         sourceKind = source.kind,
         sourceIndex = source.index,
@@ -1241,19 +1561,6 @@ local function findHintMove()
     end
     if isPyramidMode(game.mode) then return nil end
     if game.mode == "calculation" then
-        local current = game.waste[#game.waste]
-        if current then
-            return {
-                kind = "move",
-                source = { kind = "waste", index = 1, cardIndex = #game.waste },
-                destinationKind = "tableau",
-                destinationIndex = 1,
-                card = current,
-                cardKey = getCardKey(current),
-                cardCount = 1,
-                priority = 50,
-            }
-        end
         for columnIndex, column in ipairs(game.tableau) do
             local card = column[#column]
             if card then
@@ -1272,6 +1579,25 @@ local function findHintMove()
                     end
                 end
             end
+        end
+        local current = game.waste[#game.waste]
+        if current then
+            local destinationIndex = 1
+            for columnIndex = 2, #game.tableau do
+                if #game.tableau[columnIndex] < #game.tableau[destinationIndex] then
+                    destinationIndex = columnIndex
+                end
+            end
+            return {
+                kind = "move",
+                source = { kind = "waste", index = 1, cardIndex = #game.waste },
+                destinationKind = "tableau",
+                destinationIndex = destinationIndex,
+                card = current,
+                cardKey = getCardKey(current),
+                cardCount = 1,
+                priority = 50,
+            }
         end
         return nil
     end
@@ -1332,7 +1658,7 @@ local function findHintMove()
                         cardCount = #sourceColumn,
                         priority = 75,
                     }
-                    if not isRecentReverse(candidate) then
+                    if not isRecentReverse(candidate) and not candidateRepeatsHintState(candidate) then
                         candidates[#candidates + 1] = candidate
                     end
                 end
@@ -1361,7 +1687,7 @@ local function findHintMove()
         return nil
     end
 
-    local function addCandidate(kind, index, cardIndex, card, priority)
+    local function addCandidate(kind, index, cardIndex, card)
         if not card or not card.faceUp then
             return
         end
@@ -1371,34 +1697,41 @@ local function findHintMove()
             return
         end
         local cardCount = #moving
+        local uncoversHidden = kind == "tableau"
+            and cardIndex > 1
+            and not game.tableau[index][cardIndex - 1].faceUp
 
         for destinationIndex = 1, #game.tableau do
             if not (game.mode == "crescent" and kind == "foundation")
                 and not (kind == "tableau" and index == destinationIndex)
                 and canPlaceOnTableau(card, game.tableau[destinationIndex])
                 and rules.CanMoveStack(game, source, moving, destinationIndex) then
-                local uncoversHidden = kind == "tableau"
-                    and cardIndex > 1
-                    and not game.tableau[index][cardIndex - 1].faceUp
-                local candidate = {
-                    kind = "move",
-                    source = source,
-                    destinationKind = "tableau",
-                    destinationIndex = destinationIndex,
-                    card = card,
-                    cardKey = getCardKey(card),
-                    cardCount = cardCount,
-                    priority = (uncoversHidden and 100 or priority),
-                }
-                if not isRecentReverse(candidate) then
-                    candidates[#candidates + 1] = candidate
+                local candidatePriority = getHintCandidatePriority(kind, index, cardIndex, card,
+                    cardCount, "tableau", destinationIndex, uncoversHidden)
+                if candidatePriority then
+                    local candidate = {
+                        kind = "move",
+                        source = source,
+                        destinationKind = "tableau",
+                        destinationIndex = destinationIndex,
+                        card = card,
+                        cardKey = getCardKey(card),
+                        cardCount = cardCount,
+                        priority = candidatePriority,
+                    }
+                    if not isRecentReverse(candidate) and not candidateRepeatsHintState(candidate) then
+                        candidates[#candidates + 1] = candidate
+                    end
                 end
             end
         end
 
         if #moving == 1 then
             for foundationIndex = 1, #game.foundations do
-                if rules.CanPlaceOnFoundation(game, card, foundationIndex) then
+                if rules.CanPlaceOnFoundation(game, card, foundationIndex)
+                    and not (kind == "foundation" and index == foundationIndex) then
+                    local candidatePriority = getHintCandidatePriority(kind, index, cardIndex, card,
+                        cardCount, "foundation", foundationIndex, uncoversHidden)
                     local candidate = {
                         kind = "move",
                         source = source,
@@ -1407,9 +1740,10 @@ local function findHintMove()
                         card = card,
                         cardKey = getCardKey(card),
                         cardCount = 1,
-                        priority = 80,
+                        priority = candidatePriority or 0,
                     }
-                    if not isRecentReverse(candidate) then
+                    if candidatePriority and not isRecentReverse(candidate)
+                        and not candidateRepeatsHintState(candidate) then
                         candidates[#candidates + 1] = candidate
                     end
                 end
@@ -1417,6 +1751,8 @@ local function findHintMove()
 
             for cellIndex = 1, game.cellCount do
                 if rules.CanPlaceInCell(game, card, cellIndex) then
+                    local candidatePriority = getHintCandidatePriority(kind, index, cardIndex, card,
+                        cardCount, "cell", cellIndex, uncoversHidden)
                     local candidate = {
                         kind = "move",
                         source = source,
@@ -1425,9 +1761,10 @@ local function findHintMove()
                         card = card,
                         cardKey = getCardKey(card),
                         cardCount = 1,
-                        priority = 25,
+                        priority = candidatePriority or 0,
                     }
-                    if not isRecentReverse(candidate) then
+                    if candidatePriority and not isRecentReverse(candidate)
+                        and not candidateRepeatsHintState(candidate) then
                         candidates[#candidates + 1] = candidate
                     end
                 end
@@ -1436,13 +1773,13 @@ local function findHintMove()
     end
 
     if #game.waste > 0 then
-        addCandidate("waste", 1, #game.waste, game.waste[#game.waste], 55)
+        addCandidate("waste", 1, #game.waste, game.waste[#game.waste])
     end
 
     for columnIndex, column in ipairs(game.tableau) do
         for cardIndex, card in ipairs(column) do
             if card.faceUp then
-                addCandidate("tableau", columnIndex, cardIndex, card, 55)
+                addCandidate("tableau", columnIndex, cardIndex, card)
             end
         end
     end
@@ -1450,30 +1787,38 @@ local function findHintMove()
     for cellIndex = 1, game.cellCount do
         local card = game.cells[cellIndex]
         if card then
-            addCandidate("cell", cellIndex, 1, card, 45)
+            addCandidate("cell", cellIndex, 1, card)
         end
     end
 
     if #game.reserve > 0 then
         if game.mode == "kingalbert" or game.mode == "flowergarden" then
             for reserveIndex, card in ipairs(game.reserve) do
-                addCandidate("reserve", 1, reserveIndex, card, 65)
+                addCandidate("reserve", 1, reserveIndex, card)
             end
         else
-            addCandidate("reserve", 1, #game.reserve, game.reserve[#game.reserve], 65)
+            addCandidate("reserve", 1, #game.reserve, game.reserve[#game.reserve])
         end
     end
 
     for foundationIndex, pile in ipairs(game.foundations) do
         local card = pile[#pile]
         if card then
-            addCandidate("foundation", foundationIndex, #pile, card, 35)
+            addCandidate("foundation", foundationIndex, #pile, card)
         end
     end
 
     table.sort(candidates, function(a, b)
-        return a.priority > b.priority
+        if a.priority ~= b.priority then return a.priority > b.priority end
+        if a.source.kind ~= b.source.kind then return a.source.kind < b.source.kind end
+        if a.source.index ~= b.source.index then return a.source.index < b.source.index end
+        if a.source.cardIndex ~= b.source.cardIndex then return a.source.cardIndex < b.source.cardIndex end
+        if a.destinationKind ~= b.destinationKind then return a.destinationKind < b.destinationKind end
+        return a.destinationIndex < b.destinationIndex
     end)
+    if candidates[1] and candidates[1].priority <= 20 and #game.stock > 0 then
+        return nil
+    end
     return candidates[1]
 end
 
@@ -1489,17 +1834,17 @@ showHint = function()
     game.matchSelection = {}
 
     if game.mode == "gaps" then
-        local move = rules.FindGapsMove(game, true)
+        local move = rules.FindGapsMove(game, true, candidateRepeatsHintState)
         if move then
             game.hint = move
             game.selected = move.source
             game.message = "Hint: Move " .. cardName(move.card) .. " into gap "
                 .. move.destinationIndex .. ". Click the highlighted gap."
-        elseif rules.FindGapsMove(game) then
-            game.message = "Every legal Gaps move would reverse a recent move. The hint is skipping those repeats."
         elseif (game.redealsRemaining or 0) > 0 then
             game.hint = { kind = "draw" }
-            game.message = "Hint: No gap move is available. Click REDEAL to reshuffle the unlocked cards."
+            game.message = "Hint: No useful non-repeating Gaps move is available. Click REDEAL to reshuffle the unlocked cards."
+        elseif rules.FindGapsMove(game) then
+            game.message = "Every legal Gaps move repeats a recent move or board position, and no redeals remain. Start a new deal."
         else
             game.message = "No legal gap move or redeal remains. Start a new deal."
         end
@@ -1822,7 +2167,7 @@ local function tryMoveToTableau(columnIndex)
         saveUndoState()
         moving = rules.MoveSelected(game, game.selected)
         destination[1] = moving[1]
-        rememberTransfer({ kind = "waste", index = 1 }, "tableau", columnIndex, moving, false)
+        rememberTransfer({ kind = "waste", index = 1 }, "tableau", columnIndex, moving)
         game.moves = game.moves + 1
         game.selected = nil
         game.hint = nil
@@ -1879,7 +2224,7 @@ local function tryMoveToTableau(columnIndex)
         for _, card in ipairs(moving) do
             accordionDestination[#accordionDestination + 1] = card
         end
-        rememberTransfer(selected, "tableau", columnIndex, moving, false)
+        rememberTransfer(selected, "tableau", columnIndex, moving)
         game.moves = game.moves + 1
         if not finishIfWon() then
             game.message = "Moved the pile onto a matching rank or suit."
@@ -1896,13 +2241,12 @@ local function tryMoveToTableau(columnIndex)
     end
 
     saveUndoState()
-    local revealedHidden
-    moving, revealedHidden = rules.MoveSelected(game, selected)
+    moving = rules.MoveSelected(game, selected)
     for _, card in ipairs(moving) do
         destination[#destination + 1] = card
     end
 
-    rememberTransfer(selected, "tableau", columnIndex, moving, revealedHidden)
+    rememberTransfer(selected, "tableau", columnIndex, moving)
     rules.FillCanfieldColumns(game)
     if rules.CompleteSpiderRuns(game) then
         game.message = "Completed a Spider run."
@@ -1969,8 +2313,7 @@ local function tryMoveToFoundation(suitIndex)
     end
 
     saveUndoState()
-    local revealedHidden
-    moving, revealedHidden = rules.MoveSelected(game, selected)
+    moving = rules.MoveSelected(game, selected)
     destination[#destination + 1] = moving[1]
     if refillSultanCell then
         local replacement = table.remove(game.waste)
@@ -1988,7 +2331,7 @@ local function tryMoveToFoundation(suitIndex)
         replacement.faceUp = true
         game.tableau[selected.index][1] = replacement
     end
-    rememberTransfer(selected, "foundation", suitIndex, moving, revealedHidden)
+    rememberTransfer(selected, "foundation", suitIndex, moving)
     rules.FillCanfieldColumns(game)
     game.moves = game.moves + 1
 
@@ -2018,7 +2361,7 @@ local function tryMoveToCell(cellIndex)
     local selected = game.selected
     local cards = takeSelectedCards()
     game.cells[cellIndex] = cards[1]
-    rememberTransfer(selected, "cell", cellIndex, cards, false)
+    rememberTransfer(selected, "cell", cellIndex, cards)
     game.moves = game.moves + 1
     game.message = "Moved " .. cardName(cards[1]) .. " to a free cell."
     refreshUI()
@@ -2037,7 +2380,7 @@ local function tryMoveToMissMilliganReserve()
     local selected = game.selected
     moving = rules.MoveSelected(game, selected)
     game.reserve = moving
-    rememberTransfer(selected, "reserve", 1, moving, false)
+    rememberTransfer(selected, "reserve", 1, moving)
     game.moves = game.moves + 1
     game.selected = nil
     game.hint = nil
@@ -2270,7 +2613,7 @@ onCardClicked = function(entry)
                 local selected = game.selected
                 local moving = rules.MoveSelected(game, selected)
                 game.tableau[entry.index][1] = moving[1]
-                rememberTransfer(selected, "tableau", entry.index, moving, false)
+                rememberTransfer(selected, "tableau", entry.index, moving)
                 game.moves = game.moves + 1
                 game.selected = nil
                 game.hint = nil
@@ -2730,6 +3073,7 @@ refreshUI = function()
     if not frame then
         return
     end
+    rememberHintState()
 
     for _, button in ipairs(cardPool) do
         button:Hide()
@@ -3228,6 +3572,7 @@ undoLastMove = function()
     game.matchSelection = {}
     game.hint = nil
     game.dragging = nil
+    game.hintStateHistory = {}
     game.message = "Undid the last move."
     refreshUI()
 end
@@ -3235,6 +3580,7 @@ end
 startNewDeal = function(modeId)
     rules.NewDeal(game, modeId or game.mode)
     game.undoHistory = {}
+    game.hintStateHistory = {}
     local info = rules.GetInfo(game.mode)
     game.message = (info and info.title or "Solitaire") .. " deal started."
     if database then
