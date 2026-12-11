@@ -1389,29 +1389,29 @@ local function foundationHintPriority(card, foundationIndex)
     return 60
 end
 
-local function cardHasNewDestination(card, sourceIndex, destinationIndex, allowCell)
+local function findNewDestinationForCard(card, sourceIndex, destinationIndex, allowCell)
     if not card or not card.faceUp then
-        return false
+        return nil
     end
     for foundationIndex = 1, #game.foundations do
         if rules.CanPlaceOnFoundation(game, card, foundationIndex) then
-            return true
+            return { kind = "foundation", index = foundationIndex }
         end
     end
     for columnIndex, column in ipairs(game.tableau) do
         if columnIndex ~= sourceIndex and columnIndex ~= destinationIndex
             and canPlaceOnTableau(card, column) then
-            return true
+            return { kind = "tableau", index = columnIndex }
         end
     end
     if allowCell ~= false then
         for cellIndex = 1, game.cellCount do
             if rules.CanPlaceInCell(game, card, cellIndex) then
-                return true
+                return { kind = "cell", index = cellIndex }
             end
         end
     end
-    return false
+    return nil
 end
 
 local freeCellColumnModes = {
@@ -1477,7 +1477,7 @@ local function hasUsefulCardForNewEmptyColumn(candidate)
 end
 
 local function getHintCandidatePriority(kind, index, cardIndex, card, cardCount,
-    destinationKind, destinationIndex, uncoversHidden)
+    destinationKind, destinationIndex, uncoversHidden, followUpDestination)
     if uncoversHidden and destinationKind ~= "foundation" then
         return 120
     end
@@ -1495,12 +1495,13 @@ local function getHintCandidatePriority(kind, index, cardIndex, card, cardCount,
 
     if destinationKind == "tableau" then
         if kind == "tableau" then
-            local column = game.tableau[index]
-            local exposedCard = cardIndex > 1 and column[cardIndex - 1]
-            if exposedCard and cardHasNewDestination(exposedCard, index, destinationIndex) then
-                return 55
+            if followUpDestination then
+                if followUpDestination.kind == "foundation" then return 90 end
+                if followUpDestination.kind == "tableau" then return 65 end
+                return 25
             end
 
+            local column = game.tableau[index]
             local candidate = {
                 source = { kind = kind, index = index, cardIndex = cardIndex },
                 destinationKind = destinationKind,
@@ -1523,9 +1524,12 @@ local function getHintCandidatePriority(kind, index, cardIndex, card, cardCount,
         if kind == "cell" then
             return nil
         elseif kind == "tableau" then
-            local column = game.tableau[index]
-            local exposedCard = cardIndex > 1 and column[cardIndex - 1]
-            return exposedCard and cardHasNewDestination(exposedCard, index, nil, false) and 55 or 20
+            if followUpDestination then
+                if followUpDestination.kind == "foundation" then return 90 end
+                if followUpDestination.kind == "tableau" then return 65 end
+                return 25
+            end
+            return 20
         elseif game.mode == "sultan" then
             return kind == "waste" and 60 or nil
         end
@@ -1697,17 +1701,19 @@ local function findHintMove()
             return
         end
         local cardCount = #moving
-        local uncoversHidden = kind == "tableau"
-            and cardIndex > 1
-            and not game.tableau[index][cardIndex - 1].faceUp
+        local exposedCard = kind == "tableau" and cardIndex > 1
+            and game.tableau[index][cardIndex - 1] or nil
+        local uncoversHidden = exposedCard and not exposedCard.faceUp
 
         for destinationIndex = 1, #game.tableau do
             if not (game.mode == "crescent" and kind == "foundation")
                 and not (kind == "tableau" and index == destinationIndex)
                 and canPlaceOnTableau(card, game.tableau[destinationIndex])
                 and rules.CanMoveStack(game, source, moving, destinationIndex) then
+                local followUpDestination = exposedCard
+                    and findNewDestinationForCard(exposedCard, index, destinationIndex)
                 local candidatePriority = getHintCandidatePriority(kind, index, cardIndex, card,
-                    cardCount, "tableau", destinationIndex, uncoversHidden)
+                    cardCount, "tableau", destinationIndex, uncoversHidden, followUpDestination)
                 if candidatePriority then
                     local candidate = {
                         kind = "move",
@@ -1718,6 +1724,11 @@ local function findHintMove()
                         cardKey = getCardKey(card),
                         cardCount = cardCount,
                         priority = candidatePriority,
+                        followUp = followUpDestination and {
+                            card = exposedCard,
+                            destinationKind = followUpDestination.kind,
+                            destinationIndex = followUpDestination.index,
+                        } or nil,
                     }
                     if not isRecentReverse(candidate) and not candidateRepeatsHintState(candidate) then
                         candidates[#candidates + 1] = candidate
@@ -1751,8 +1762,10 @@ local function findHintMove()
 
             for cellIndex = 1, game.cellCount do
                 if rules.CanPlaceInCell(game, card, cellIndex) then
+                    local followUpDestination = exposedCard
+                        and findNewDestinationForCard(exposedCard, index, nil, false)
                     local candidatePriority = getHintCandidatePriority(kind, index, cardIndex, card,
-                        cardCount, "cell", cellIndex, uncoversHidden)
+                        cardCount, "cell", cellIndex, uncoversHidden, followUpDestination)
                     local candidate = {
                         kind = "move",
                         source = source,
@@ -1762,6 +1775,11 @@ local function findHintMove()
                         cardKey = getCardKey(card),
                         cardCount = 1,
                         priority = candidatePriority or 0,
+                        followUp = followUpDestination and {
+                            card = exposedCard,
+                            destinationKind = followUpDestination.kind,
+                            destinationIndex = followUpDestination.index,
+                        } or nil,
                     }
                     if candidatePriority and not isRecentReverse(candidate)
                         and not candidateRepeatsHintState(candidate) then
@@ -1976,7 +1994,20 @@ showHint = function()
         else
             destination = "tableau column " .. move.destinationIndex
         end
-        game.message = "Hint: Move " .. cardName(move.card) .. " to the " .. destination .. ". Click the highlighted destination."
+        local message = "Hint: Move " .. cardName(move.card) .. " to the " .. destination .. "."
+        if move.followUp then
+            local followUpDestination
+            if move.followUp.destinationKind == "foundation" then
+                followUpDestination = suits[game.foundationSuits[move.followUp.destinationIndex]].name .. " foundation"
+            elseif move.followUp.destinationKind == "cell" then
+                followUpDestination = "free cell " .. move.followUp.destinationIndex
+            else
+                followUpDestination = "tableau column " .. move.followUp.destinationIndex
+            end
+            message = "Hint: Move " .. cardName(move.card) .. " to the " .. destination
+                .. " to expose " .. cardName(move.followUp.card) .. " for the " .. followUpDestination .. "."
+        end
+        game.message = message .. " Click the highlighted destination."
         refreshUI()
         return
     end
